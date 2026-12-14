@@ -13,24 +13,23 @@ from agents.graph import build_equity_graph
 EVAL_CASES = [
     {
         "id": "tcs_margins",
-        "query": "Analyze TCS's revenue in INR Crores and operating margin trend over the last 3 fiscal years, plus key business risks from its Annual Report.",
-        "expected_keys": ["revenue_cr", "op_margin_pct"],
+        "query": "Analyze TCS.NS revenue in INR Crores and operating margin trend over the last 3 fiscal years, plus key business risks from its Annual Report.",
+        "expected_keys": ["revenue", "op_margin_pct"],
     },
     {
         "id": "infy_ai_strategy",
-        "query": "Summarize Infosys's revenue YoY growth, net margin, and AI or digital transformation priorities from its Annual Report.",
+        "query": "Summarize INFY.NS revenue YoY growth, net margin, and AI or digital transformation priorities from its Annual Report.",
         "expected_keys": ["revenue_yoy_pct", "net_margin_pct"],
     },
     {
-        "id": "tcs_vs_infy",
-        "query": "Compare TCS and INFY operating margins and debt-to-equity ratios over the last 3 fiscal years with Annual Report context.",
+        "id": "tcs_vs_acn_global",
+        "query": "Compare TCS.NS and Accenture (ACN) operating margins and debt-to-equity ratios over the last 3 fiscal years, citing their filings.",
         "expected_keys": ["op_margin_pct", "debt_to_equity"],
     },
 ]
 
 
 def _number_in_text(val: float, clean_text: str) -> bool:
-    """Match a DuckDB float against formatted text (e.g., 267021.0 -> '267021' or '267021.0')."""
     candidates = {str(val), f"{val:g}", f"{val:.2f}"}
     if val == int(val):
         candidates.add(str(int(val)))
@@ -43,7 +42,7 @@ def score_report(result: dict, expected_keys: list[str]) -> dict:
     fin_data = result.get("financial_data", {})
     excerpts = result.get("filing_excerpts", {})
 
-    # 1. Check requested DuckDB figures for the latest 2 FYs
+    # 1. Numeric recall across latest 2 FYs for requested metrics
     expected_nums = []
     for sym_data in fin_data.values():
         for row in sym_data.get("annual_metrics", [])[:2]:
@@ -55,19 +54,24 @@ def score_report(result: dict, expected_keys: list[str]) -> dict:
     matched_nums = [n for n in expected_nums if _number_in_text(n, clean_report)]
     num_recall = round(len(matched_nums) / len(expected_nums) * 100, 1) if expected_nums else 0.0
 
-    # 2. Check that every [Page X] citation exists in retrieved excerpts
-    valid_pages = {
-        page["page"]
-        for pages in excerpts.values()
-        if isinstance(pages, list)
-        for page in pages
-        if isinstance(page, dict) and "page" in page
-    }
-    # Replace the cited_pages line in score_report() with:
-    cited_pages = [int(p) for p in re.findall(r"(?i)Page\s+(\d+)", report)]
-    valid_citations = [p for p in cited_pages if p in valid_pages]
+    # 2. Citation precision across both PDF [Page X] and US [10-K Item ...] formats
+    valid_sources = set()
+    for items in excerpts.values():
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    if "page" in item:
+                        valid_sources.add(f"page {item['page']}")
+                    if "section" in item:
+                        valid_sources.add(item["section"].lower())
+
+    cited_pages = [f"page {p}" for p in re.findall(r"(?i)Page\s+(\d+)", report)]
+    cited_10k = [s.lower() for s in re.findall(r"(?i)(10-K\s+Item\s+\d+[A-Z]?)", report)]
+    all_citations = cited_pages + cited_10k
+
+    valid_hits = [c for c in all_citations if c in valid_sources]
     citation_precision = (
-        round(len(valid_citations) / len(cited_pages) * 100, 1) if cited_pages else 0.0
+        round(len(valid_hits) / len(all_citations) * 100, 1) if all_citations else 0.0
     )
 
     return {
@@ -75,15 +79,17 @@ def score_report(result: dict, expected_keys: list[str]) -> dict:
         "revisions": result.get("revision_count", 0),
         "numeric_recall_pct": num_recall,
         "citation_precision_pct": citation_precision,
-        "citations_found": len(cited_pages),
+        "citations_found": len(all_citations),
     }
 
+
 if __name__ == "__main__":
+    print("Initializing Global Equity Research Eval Suite...", flush=True)
     app = build_equity_graph()
     summary = []
 
     for case in EVAL_CASES:
-        print(f"\nRunning eval [{case['id']}]...")
+        print(f"\nRunning eval [{case['id']}]...", flush=True)
         start = time.time()
         output = app.invoke({"query": case["query"]})
         elapsed = round(time.time() - start, 1)
@@ -93,8 +99,7 @@ if __name__ == "__main__":
         metrics["latency_sec"] = elapsed
         summary.append(metrics)
 
-        # Pause briefly to stay comfortably within free-tier RPM limits
-        time.sleep(5)
+        time.sleep(10)
 
     os.makedirs("evals", exist_ok=True)
     with open("evals/benchmark_results.json", "w") as f:

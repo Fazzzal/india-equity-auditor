@@ -4,7 +4,6 @@ import yfinance as yf
 
 
 def _first_valid(df: pd.DataFrame, candidates: list[str], col) -> float | None:
-    """Return the first non-null value matching any candidate row label."""
     if df is None or df.empty or col not in df.columns:
         return None
     for label in candidates:
@@ -17,10 +16,10 @@ def _first_valid(df: pd.DataFrame, candidates: list[str], col) -> float | None:
 
 def get_financial_metrics(symbol: str) -> dict:
     """
-    Fetch multi-year annual financials for an NSE symbol (e.g., 'TCS' or 'TCS.NS')
-    and compute deterministic metrics in INR Crores using DuckDB.
+    Fetch multi-year annual financials for any global Yahoo Finance ticker
+    (e.g., 'TCS.NS', 'ACN', 'SAP.DE', 'AZN.L', '7203.T') and compute ratios in DuckDB.
     """
-    ticker_str = symbol.upper() if symbol.upper().endswith((".NS", ".BO")) else f"{symbol.upper()}.NS"
+    ticker_str = symbol.strip().upper()
     ticker = yf.Ticker(ticker_str)
 
     inc = ticker.income_stmt
@@ -28,6 +27,17 @@ def get_financial_metrics(symbol: str) -> dict:
 
     if inc is None or inc.empty:
         return {"error": f"No income statement data found for {ticker_str}"}
+
+    # Detect reporting currency (defaults to INR for .NS/.BO, USD otherwise)
+    default_ccy = "INR" if ticker_str.endswith((".NS", ".BO")) else "USD"
+    try:
+        currency = ticker.info.get("financialCurrency") or default_ccy
+    except Exception:
+        currency = default_ccy
+
+    # Scale INR to Crores (1e7); scale other global currencies to Millions (1e6)
+    scale = 1e7 if currency == "INR" else 1e6
+    unit_label = "INR Crores" if currency == "INR" else f"{currency} Millions"
 
     rows = []
     for col in inc.columns:
@@ -52,11 +62,11 @@ def get_financial_metrics(symbol: str) -> dict:
 
         rows.append({
             "fy": fy,
-            "revenue_cr": round(rev / 1e7, 2) if rev is not None else None,
-            "operating_income_cr": round(ebit / 1e7, 2) if ebit is not None else None,
-            "net_income_cr": round(net / 1e7, 2) if net is not None else None,
-            "total_debt_cr": round(debt / 1e7, 2) if debt is not None else None,
-            "equity_cr": round(equity / 1e7, 2) if equity is not None else None,
+            "revenue": round(rev / scale, 2) if rev is not None else None,
+            "operating_income": round(ebit / scale, 2) if ebit is not None else None,
+            "net_income": round(net / scale, 2) if net is not None else None,
+            "total_debt": round(debt / scale, 2) if debt is not None else None,
+            "equity": round(equity / scale, 2) if equity is not None else None,
         })
 
     df = pd.DataFrame(rows).sort_values("fy")
@@ -65,35 +75,28 @@ def get_financial_metrics(symbol: str) -> dict:
     query = """
         SELECT
             fy,
-            revenue_cr,
+            revenue,
             ROUND(
-                (revenue_cr - LAG(revenue_cr) OVER (ORDER BY fy))
-                / NULLIF(LAG(revenue_cr) OVER (ORDER BY fy), 0) * 100, 2
+                (revenue - LAG(revenue) OVER (ORDER BY fy))
+                / NULLIF(LAG(revenue) OVER (ORDER BY fy), 0) * 100, 2
             ) AS revenue_yoy_pct,
-            net_income_cr,
-            ROUND(operating_income_cr / NULLIF(revenue_cr, 0) * 100, 2) AS op_margin_pct,
-            ROUND(net_income_cr / NULLIF(revenue_cr, 0) * 100, 2) AS net_margin_pct,
-            ROUND(total_debt_cr / NULLIF(equity_cr, 0), 2) AS debt_to_equity
+            net_income,
+            ROUND(operating_income / NULLIF(revenue, 0) * 100, 2) AS op_margin_pct,
+            ROUND(net_income / NULLIF(revenue, 0) * 100, 2) AS net_margin_pct,
+            ROUND(total_debt / NULLIF(equity, 0), 2) AS debt_to_equity
         FROM df
         ORDER BY fy DESC
     """
     metrics_df = con.execute(query).df()
     con.close()
 
-    # Convert pandas NaN to Python None for strict JSON / LLM compatibility
     clean_records = [
         {k: (None if pd.isna(v) else v) for k, v in rec.items()}
         for rec in metrics_df.to_dict(orient="records")
     ]
 
-    result = {
+    return {
         "symbol": ticker_str,
-        "currency": "INR Crores",
+        "unit": unit_label,
         "annual_metrics": clean_records,
     }
-
-    # Helpful debug hint if revenue is still missing for an edge-case ticker
-    if all(r["revenue_cr"] is None for r in clean_records):
-        result["debug_income_stmt_rows"] = list(inc.index)
-
-    return result

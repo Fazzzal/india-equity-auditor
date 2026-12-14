@@ -3,6 +3,12 @@ import pandas as pd
 import streamlit as st
 from agents.graph import build_equity_graph
 
+try:
+    if "GOOGLE_API_KEY" in st.secrets:
+        os.environ["GOOGLE_API_KEY"] = st.secrets["GOOGLE_API_KEY"]
+except Exception:
+    pass
+
 st.set_page_config(
     page_title="India Equity Research & Filing Auditor",
     page_icon="📊",
@@ -24,14 +30,14 @@ with st.sidebar:
     presets = [
         "Analyze TCS's revenue growth and operating margin trend from FY2023 to FY2026, and highlight its AI strategy and risks.",
         "Summarize Infosys's revenue YoY growth, net margin, and AI priorities from its latest Annual Report.",
-        "Compare TCS and INFY operating margins and debt-to-equity ratios over the last 3 fiscal years.",
+        "Compare TCS.NS and Accenture (ACN) operating margins and debt-to-equity ratios over the last 3 fiscal years, citing their filings.",
     ]
     selected_preset = st.selectbox("Choose a sample query:", ["Custom query..."] + presets)
 
     st.divider()
     st.header("Upload Annual Report PDF")
-    st.caption("Optional: upload any Indian company's Annual Report to bypass live NSE downloads.")
-    upload_symbol = st.text_input("NSE Ticker (e.g., RELIANCE, HDFCBANK)").strip().upper()
+    st.caption("Optional: upload an Indian or international Annual Report PDF.")
+    upload_symbol = st.text_input("Full Ticker (e.g., RELIANCE.NS, SAP.DE, AZN.L)").strip().upper()
     uploaded_pdf = st.file_uploader("Upload PDF", type=["pdf"])
 
     if uploaded_pdf and upload_symbol:
@@ -90,24 +96,27 @@ if run_btn and query.strip():
 
     with tab_data:
         for sym, payload in final_state.get("financial_data", {}).items():
-            st.subheader(f"{payload.get('symbol', sym)} ({payload.get('currency', 'INR Crores')})")
+            st.subheader(f"{payload.get('symbol', sym)} ({payload.get('unit', 'N/A')})")
             rows = payload.get("annual_metrics", [])
             if rows:
                 df = pd.DataFrame(rows).sort_values("fy")
                 st.dataframe(df, use_container_width=True, hide_index=True)
-                if "revenue_cr" in df.columns and df["revenue_cr"].notna().any():
-                    st.bar_chart(df.set_index("fy")["revenue_cr"])
+                if "revenue" in df.columns and df["revenue"].notna().any():
+                    st.bar_chart(df.set_index("fy")["revenue"])
 
     with tab_audit:
         st.subheader("Critic Verdict")
         st.write(final_state.get("critic_feedback", "N/A"))
         st.subheader("Retrieved Annual Report Pages")
-        for sym, pages in final_state.get("filing_excerpts", {}).items():
+        for sym, items in final_state.get("filing_excerpts", {}).items():
             st.markdown(f"**{sym}**")
-            if isinstance(pages, list):
-                for p in pages:
-                    if "page" in p:
-                        with st.expander(f"Page {p['page']} (Keyword Score: {p.get('score', 0)})"):
-                            st.text(p.get("text", ""))
+            if isinstance(items, list):
+                for item in items:
+                    if "page" in item:
+                        with st.expander(f"Page {item['page']} (Keyword Score: {item.get('score', 0)})"):
+                            st.text(item.get("text", ""))
+                    elif "section" in item:
+                        with st.expander(f"{item['section']} (Filed: {item.get('filing_date', 'N/A')})"):
+                            st.text(item.get("text", ""))
                     else:
-                        st.warning(p.get("error", str(p)))
+                        st.warning(item.get("error", str(item)))

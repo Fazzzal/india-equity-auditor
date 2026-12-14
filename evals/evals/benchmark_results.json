@@ -4,9 +4,9 @@
     "revisions": 1,
     "numeric_recall_pct": 100.0,
     "citation_precision_pct": 100.0,
-    "citations_found": 8,
+    "citations_found": 9,
     "case_id": "tcs_margins",
-    "latency_sec": 12.9
+    "latency_sec": 9.7
   },
   {
     "critic_approved": true,
@@ -15,15 +15,15 @@
     "citation_precision_pct": 100.0,
     "citations_found": 7,
     "case_id": "infy_ai_strategy",
-    "latency_sec": 12.6
+    "latency_sec": 15.8
   },
   {
     "critic_approved": true,
     "revisions": 1,
     "numeric_recall_pct": 100.0,
     "citation_precision_pct": 100.0,
-    "citations_found": 8,
-    "case_id": "tcs_vs_infy",
-    "latency_sec": 9.9
+    "citations_found": 5,
+    "case_id": "tcs_vs_acn_global",
+    "latency_sec": 20.8
   }
 ]

@@ -10,12 +10,18 @@ from mcp.server.mcpserver import MCPServer
 from tools.filings import (
     download_annual_report,
     extract_relevant_pages,
+    extract_us_sec_10k,
     list_nse_annual_reports,
 )
 from tools.financials import get_financial_metrics
 
 mcp = MCPServer("india-equity-auditor")
 
+
+@mcp.tool()
+def fetch_us_sec_10k(symbol: str, max_chars: int = 3000) -> list[dict]:
+    """Fetch Risk Factors (Item 1A) and MD&A (Item 7) from a US company's latest SEC 10-K."""
+    return extract_us_sec_10k(symbol, max_chars=max_chars)
 
 @mcp.tool()
 def fetch_nse_financials(symbol: str) -> dict:

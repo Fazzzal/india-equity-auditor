@@ -13,6 +13,7 @@ from agents.state import AgentState
 from tools.filings import (
     download_annual_report,
     extract_relevant_pages,
+    extract_us_sec_10k,
     list_nse_annual_reports,
 )
 from tools.financials import get_financial_metrics
@@ -63,19 +64,26 @@ def _extract_text(content) -> str:
 
 class ResearchPlan(BaseModel):
     symbols: list[str] = Field(
-        description="NSE stock ticker symbols without .NS suffix (e.g., ['TCS', 'INFY'])."
+        description=(
+            "Full Yahoo Finance ticker symbols with exchange suffix where required: "
+            "'.NS' or '.BO' for India (e.g., 'TCS.NS', 'INFY.NS'), no suffix for US "
+            "(e.g., 'ACN', 'NVDA', 'AAPL'), '.L' for UK, '.DE' for Germany, '.T' for Japan."
+        )
     )
     keywords: list[str] = Field(
-        description="3 to 5 keywords to locate relevant sections in the Annual Report (e.g., ['risk factors', 'margin', 'AI', 'headwinds'])."
+        description="3 to 5 keywords to locate relevant sections in Annual Report PDFs."
     )
 
 
 class CriticVerdict(BaseModel):
     approved: bool = Field(
-        description="True ONLY if every number matches the DuckDB financial_data and every qualitative claim cites a valid [Page X] from filing_excerpts."
+        description=(
+            "True ONLY if every number and currency unit matches financial_data and "
+            "every qualitative claim cites a valid [Page X] or [10-K Item 1A] / [10-K Item 7] source."
+        )
     )
     feedback: str = Field(
-        description="Specific list of mismatched numbers, unsupported claims, or missing citations. Write 'Approved' if none."
+        description="Specific list of mismatched numbers, wrong units, or invalid citations. Write 'Approved' if none."
     )
 
 
@@ -106,35 +114,52 @@ def quant_node(state: AgentState) -> dict:
 
 def filing_analyst_node(state: AgentState) -> dict:
     excerpts = {}
-    for sym in state["symbols"]:
-        pdf_path = os.path.join("data", "reports", f"{sym.upper()}_latest.pdf")
+    for raw_sym in state["symbols"]:
+        sym = raw_sym.strip().upper()
 
-        # Auto-download latest Annual Report if not cached locally
-        if not os.path.exists(pdf_path):
-            try:
-                reports = list_nse_annual_reports(sym, limit=1)
-                if reports and reports[0].get("fileName"):
-                    print(f"[Filing Analyst] Downloading latest Annual Report for {sym}...")
-                    download_annual_report(reports[0]["fileName"], pdf_path)
-            except Exception as e:
-                excerpts[sym] = [{"error": f"Could not auto-download PDF ({e}). Place PDF at {pdf_path}."}]
-                continue
+        # 1. No dot suffix -> US SEC 10-K via edgartools
+        if "." not in sym:
+            print(f"[Filing Analyst] Fetching US SEC 10-K for {sym}...")
+            excerpts[sym] = extract_us_sec_10k(sym)
 
-        if os.path.exists(pdf_path):
-            print(f"[Filing Analyst] Scanning {pdf_path} for keywords...")
-            excerpts[sym] = extract_relevant_pages(pdf_path, state["keywords"], max_pages=3)
+        # 2. .NS or .BO suffix -> Indian NSE Annual Report via nsepython + PyMuPDF
+        elif sym.endswith((".NS", ".BO")):
+            base_sym = sym.split(".")[0]
+            pdf_path = os.path.join("data", "reports", f"{base_sym}_latest.pdf")
+
+            if not os.path.exists(pdf_path):
+                try:
+                    reports = list_nse_annual_reports(base_sym, limit=1)
+                    if reports and reports[0].get("fileName"):
+                        print(f"[Filing Analyst] Downloading NSE Annual Report for {sym}...")
+                        download_annual_report(reports[0]["fileName"], pdf_path)
+                except Exception as e:
+                    excerpts[sym] = [{"error": f"Could not auto-download NSE PDF ({e}). Upload at {pdf_path}."}]
+                    continue
+
+            if os.path.exists(pdf_path):
+                print(f"[Filing Analyst] Scanning {pdf_path} for keywords...")
+                excerpts[sym] = extract_relevant_pages(pdf_path, state["keywords"], max_pages=3)
+            else:
+                excerpts[sym] = [{"error": f"No Annual Report PDF available at {pdf_path}."}]
+
+        # 3. Any other international suffix (e.g., SAP.DE, AZN.L) -> Local/uploaded PDF
         else:
-            excerpts[sym] = [{"error": f"No Annual Report PDF available at {pdf_path}."}]
+            pdf_path = os.path.join("data", "reports", f"{sym}_latest.pdf")
+            if os.path.exists(pdf_path):
+                print(f"[Filing Analyst] Scanning uploaded international report {pdf_path}...")
+                excerpts[sym] = extract_relevant_pages(pdf_path, state["keywords"], max_pages=3)
+            else:
+                excerpts[sym] = [{
+                    "error": f"No local Annual Report found for {sym}. Upload {sym}_latest.pdf in the sidebar to analyze qualitative disclosures."
+                }]
 
     return {"filing_excerpts": excerpts}
 
 
 
-
 def synthesizer_node(state: AgentState) -> dict:
     rev = state.get("revision_count", 0)
-
-    # Compact JSON saves ~25-30% tokens compared to indent=2
     fin_json = json.dumps(state["financial_data"], separators=(",", ":"))
     excerpts_json = json.dumps(state["filing_excerpts"], separators=(",", ":"))
 
@@ -145,13 +170,15 @@ def synthesizer_node(state: AgentState) -> dict:
             f"{state['critic_feedback']}\n"
         )
 
-    prompt = f"""You are a senior Indian equity research analyst.
+    prompt = f"""You are a senior global equity research analyst.
 Answer the user's query using ONLY the verified data below.
 
 STRICT RULES:
-1. Never invent, round differently, or recalculate numbers. Copy exact figures from FINANCIAL DATA (INR Crores / %).
-2. Cite every qualitative point from the Annual Report with its exact page number in brackets, e.g. [Page 42].
-3. If data for a metric or filing is unavailable, state that explicitly instead of guessing.
+1. Never invent, round differently, or recalculate numbers. Copy exact figures from FINANCIAL DATA and always label each company with its exact `unit` (e.g., INR Crores, USD Millions, EUR Millions).
+2. Cite every qualitative point using the exact source format present in FILING EXCERPTS:
+   - Use [Page X] for PDF Annual Reports (e.g., [Page 42]).
+   - Use [10-K Item 1A] or [10-K Item 7] for US SEC 10-K filings.
+3. If a metric or filing excerpt is unavailable, state that explicitly instead of guessing.
 {feedback_block}
 USER QUERY:
 {state['query']}
@@ -159,14 +186,13 @@ USER QUERY:
 FINANCIAL DATA (DuckDB Verified):
 {fin_json}
 
-ANNUAL REPORT EXCERPTS:
+FILING EXCERPTS:
 {excerpts_json}
 """
     print(f"[Synthesizer] Drafting equity brief (attempt {rev + 1}) | Prompt size: {len(prompt):,} chars...")
     t0 = time.time()
     response = synth_llm.invoke(prompt)
-    elapsed = time.time() - t0
-    print(f"[Synthesizer] Finished in {elapsed:.1f}s | Usage: {response.usage_metadata}")
+    print(f"[Synthesizer] Finished in {time.time() - t0:.1f}s | Usage: {response.usage_metadata}")
 
     return {
         "draft_report": _extract_text(response.content),
@@ -175,22 +201,22 @@ ANNUAL REPORT EXCERPTS:
 
 
 def critic_node(state: AgentState) -> dict:
-    print("[Critic] Auditing draft numbers and page citations...")
+    print("[Critic] Auditing draft numbers, currency units, and citations...")
     auditor = fast_llm.with_structured_output(CriticVerdict)
 
-    prompt = f"""You are a strict financial compliance auditor.
+    prompt = f"""You are a strict global financial compliance auditor.
 Verify the DRAFT REPORT against the GROUND TRUTH data below.
 
 CHECKLIST:
-1. Every revenue, net income, margin, YoY %, and debt-to-equity figure in the draft MUST exactly match FINANCIAL DATA.
-2. Every [Page X] citation in the draft MUST correspond to a real page present in ANNUAL REPORT EXCERPTS and support the claim made.
-3. Reject if any number is fabricated or any filing claim lacks a [Page X] citation.
+1. Every revenue, net income, margin, YoY %, and debt-to-equity figure in the draft MUST match FINANCIAL DATA and use each company's exact `unit` (e.g., INR Crores vs. USD Millions vs. EUR Millions).
+2. Every qualitative filing claim MUST include a valid citation matching FILING EXCERPTS: either [Page X] (where X exists in the retrieved PDF pages) OR [10-K Item 1A] / [10-K Item 7] (when 10-K sections are present).
+3. Reject if any number is fabricated, a currency unit is mislabeled, or a filing claim lacks a valid citation.
 
 FINANCIAL DATA:
-{json.dumps(state['financial_data'], indent=2)}
+{json.dumps(state['financial_data'], separators=(",", ":"))}
 
-ANNUAL REPORT EXCERPTS:
-{json.dumps(state['filing_excerpts'], indent=2)}
+FILING EXCERPTS:
+{json.dumps(state['filing_excerpts'], separators=(",", ":"))}
 
 DRAFT REPORT:
 {state['draft_report']}
