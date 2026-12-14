@@ -2,9 +2,7 @@
 
 A stateful multi-agent AI system that audits **Indian (NSE/BSE)**, **US (SEC EDGAR)**, and **international** equities by combining deterministic financial calculations (**yfinance + DuckDB**) with source-cited qualitative analysis from official **NSE Annual Report PDFs** and **US SEC 10-K filings**. Every report is audited by an automated **Critic** verification loop, and all data/filing tools are exposed through a **Model Context Protocol (MCP v2)** server.
 
-> **Live Demo:** `[Add your Streamlit Community Cloud URL here]`
->
-> ![Streamlit Dashboard Preview](docs/screenshot.png) *(Add a screenshot of the live agent trace & DuckDB tables)*
+
 
 ---
 
