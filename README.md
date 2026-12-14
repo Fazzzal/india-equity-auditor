@@ -1,10 +1,4 @@
----
-title: India Equity Research Auditor
-emoji: 📊
-colorFrom: blue
-colorTo: green
-app_port: 8501
----
+
 
 # 🇮🇳 Agentic Indian Equity Research & Filing Auditor
 
