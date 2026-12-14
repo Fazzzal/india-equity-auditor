@@ -1,0 +1,12 @@
+streamlit
+yfinance
+duckdb
+pandas
+pymupdf
+nsepython
+langgraph
+langchain-google-genai
+pydantic
+python-dotenv
+mcp
+requests

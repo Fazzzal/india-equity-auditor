@@ -1,0 +1,234 @@
+import json
+import os
+from typing import Literal
+import time
+
+from dotenv import load_dotenv
+from google.genai._gaos.types.interactions import thinkinglevel
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, Field
+
+from agents.state import AgentState
+from tools.filings import (
+    download_annual_report,
+    extract_relevant_pages,
+    list_nse_annual_reports,
+)
+from tools.financials import get_financial_metrics
+
+load_dotenv()
+
+FAST_MODEL = "gemini-3.5-flash-lite"
+SYNTH_MODEL = "gemini-3.5-flash-lite"  # Fast synthesis; swap to gemini-3.8-flash when latency is low
+FALLBACK_MODEL = "gemini-3.8-flash"
+
+fast_llm = ChatGoogleGenerativeAI(
+    model=FAST_MODEL,
+    thinking_level="minimal",
+    timeout=60,
+    max_retries=2,
+)
+
+primary_synth_llm = ChatGoogleGenerativeAI(
+    model=SYNTH_MODEL,
+    thinking_level="low",
+    timeout=120,
+    max_retries=2,
+)
+
+fallback_synth_llm = ChatGoogleGenerativeAI(
+    model=FALLBACK_MODEL,
+    thinking_level="low",
+    timeout=180,
+    max_retries=1,
+)
+
+# Automatic model failover if the primary model hits 504 or 429
+synth_llm = primary_synth_llm.with_fallbacks([fallback_synth_llm])
+
+def _extract_text(content) -> str:
+    """Normalize Gemini string or structured block content into plain Markdown."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    return str(content)
+
+# --- Pydantic Schemas for Structured Output ---
+
+class ResearchPlan(BaseModel):
+    symbols: list[str] = Field(
+        description="NSE stock ticker symbols without .NS suffix (e.g., ['TCS', 'INFY'])."
+    )
+    keywords: list[str] = Field(
+        description="3 to 5 keywords to locate relevant sections in the Annual Report (e.g., ['risk factors', 'margin', 'AI', 'headwinds'])."
+    )
+
+
+class CriticVerdict(BaseModel):
+    approved: bool = Field(
+        description="True ONLY if every number matches the DuckDB financial_data and every qualitative claim cites a valid [Page X] from filing_excerpts."
+    )
+    feedback: str = Field(
+        description="Specific list of mismatched numbers, unsupported claims, or missing citations. Write 'Approved' if none."
+    )
+
+
+# --- Graph Nodes ---
+
+def planner_node(state: AgentState) -> dict:
+    planner = fast_llm.with_structured_output(ResearchPlan)
+    plan: ResearchPlan = planner.invoke(
+        f"Extract the Indian NSE ticker symbol(s) and Annual Report search keywords for this equity research query:\n\n{state['query']}"
+    )
+    print(f"[Planner] Symbols: {plan.symbols} | Keywords: {plan.keywords}")
+    return {
+        "symbols": plan.symbols,
+        "keywords": plan.keywords,
+        "revision_count": 0,
+        "is_approved": False,
+        "critic_feedback": "",
+    }
+
+
+def quant_node(state: AgentState) -> dict:
+    results = {}
+    for sym in state["symbols"]:
+        print(f"[Quant] Pulling DuckDB financials for {sym}...")
+        results[sym] = get_financial_metrics(sym)
+    return {"financial_data": results}
+
+
+def filing_analyst_node(state: AgentState) -> dict:
+    excerpts = {}
+    for sym in state["symbols"]:
+        pdf_path = os.path.join("data", "reports", f"{sym.upper()}_latest.pdf")
+
+        # Auto-download latest Annual Report if not cached locally
+        if not os.path.exists(pdf_path):
+            try:
+                reports = list_nse_annual_reports(sym, limit=1)
+                if reports and reports[0].get("fileName"):
+                    print(f"[Filing Analyst] Downloading latest Annual Report for {sym}...")
+                    download_annual_report(reports[0]["fileName"], pdf_path)
+            except Exception as e:
+                excerpts[sym] = [{"error": f"Could not auto-download PDF ({e}). Place PDF at {pdf_path}."}]
+                continue
+
+        if os.path.exists(pdf_path):
+            print(f"[Filing Analyst] Scanning {pdf_path} for keywords...")
+            excerpts[sym] = extract_relevant_pages(pdf_path, state["keywords"], max_pages=3)
+        else:
+            excerpts[sym] = [{"error": f"No Annual Report PDF available at {pdf_path}."}]
+
+    return {"filing_excerpts": excerpts}
+
+
+
+
+def synthesizer_node(state: AgentState) -> dict:
+    rev = state.get("revision_count", 0)
+
+    # Compact JSON saves ~25-30% tokens compared to indent=2
+    fin_json = json.dumps(state["financial_data"], separators=(",", ":"))
+    excerpts_json = json.dumps(state["filing_excerpts"], separators=(",", ":"))
+
+    feedback_block = ""
+    if state.get("critic_feedback") and not state.get("is_approved"):
+        feedback_block = (
+            f"\nPREVIOUS CRITIC FEEDBACK (FIX ALL ISSUES BELOW):\n"
+            f"{state['critic_feedback']}\n"
+        )
+
+    prompt = f"""You are a senior Indian equity research analyst.
+Answer the user's query using ONLY the verified data below.
+
+STRICT RULES:
+1. Never invent, round differently, or recalculate numbers. Copy exact figures from FINANCIAL DATA (INR Crores / %).
+2. Cite every qualitative point from the Annual Report with its exact page number in brackets, e.g. [Page 42].
+3. If data for a metric or filing is unavailable, state that explicitly instead of guessing.
+{feedback_block}
+USER QUERY:
+{state['query']}
+
+FINANCIAL DATA (DuckDB Verified):
+{fin_json}
+
+ANNUAL REPORT EXCERPTS:
+{excerpts_json}
+"""
+    print(f"[Synthesizer] Drafting equity brief (attempt {rev + 1}) | Prompt size: {len(prompt):,} chars...")
+    t0 = time.time()
+    response = synth_llm.invoke(prompt)
+    elapsed = time.time() - t0
+    print(f"[Synthesizer] Finished in {elapsed:.1f}s | Usage: {response.usage_metadata}")
+
+    return {
+        "draft_report": _extract_text(response.content),
+        "revision_count": rev + 1,
+    }
+
+
+def critic_node(state: AgentState) -> dict:
+    print("[Critic] Auditing draft numbers and page citations...")
+    auditor = fast_llm.with_structured_output(CriticVerdict)
+
+    prompt = f"""You are a strict financial compliance auditor.
+Verify the DRAFT REPORT against the GROUND TRUTH data below.
+
+CHECKLIST:
+1. Every revenue, net income, margin, YoY %, and debt-to-equity figure in the draft MUST exactly match FINANCIAL DATA.
+2. Every [Page X] citation in the draft MUST correspond to a real page present in ANNUAL REPORT EXCERPTS and support the claim made.
+3. Reject if any number is fabricated or any filing claim lacks a [Page X] citation.
+
+FINANCIAL DATA:
+{json.dumps(state['financial_data'], indent=2)}
+
+ANNUAL REPORT EXCERPTS:
+{json.dumps(state['filing_excerpts'], indent=2)}
+
+DRAFT REPORT:
+{state['draft_report']}
+"""
+    verdict: CriticVerdict = auditor.invoke(prompt)
+    print(f"[Critic] Approved: {verdict.approved} | Feedback: {verdict.feedback}")
+    return {
+        "is_approved": verdict.approved,
+        "critic_feedback": verdict.feedback,
+    }
+
+
+def route_after_critic(state: AgentState) -> Literal["synthesizer", "__end__"]:
+    if state["is_approved"] or state["revision_count"] >= 2:
+        return END
+    return "synthesizer"
+
+
+# --- Assemble Graph ---
+
+def build_equity_graph():
+    workflow = StateGraph(AgentState)
+
+    workflow.add_node("planner", planner_node)
+    workflow.add_node("quant", quant_node)
+    workflow.add_node("filing_analyst", filing_analyst_node)
+    workflow.add_node("synthesizer", synthesizer_node)
+    workflow.add_node("critic", critic_node)
+
+    workflow.add_edge(START, "planner")
+    workflow.add_edge("planner", "quant")
+    workflow.add_edge("quant", "filing_analyst")
+    workflow.add_edge("filing_analyst", "synthesizer")
+    workflow.add_edge("synthesizer", "critic")
+    workflow.add_conditional_edges(
+        "critic",
+        route_after_critic,
+        {"synthesizer": "synthesizer", END: END},
+    )
+
+    return workflow.compile()

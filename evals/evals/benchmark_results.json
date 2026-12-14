@@ -1,0 +1,29 @@
+[
+  {
+    "critic_approved": true,
+    "revisions": 1,
+    "numeric_recall_pct": 100.0,
+    "citation_precision_pct": 100.0,
+    "citations_found": 8,
+    "case_id": "tcs_margins",
+    "latency_sec": 12.9
+  },
+  {
+    "critic_approved": true,
+    "revisions": 1,
+    "numeric_recall_pct": 100.0,
+    "citation_precision_pct": 100.0,
+    "citations_found": 7,
+    "case_id": "infy_ai_strategy",
+    "latency_sec": 12.6
+  },
+  {
+    "critic_approved": true,
+    "revisions": 1,
+    "numeric_recall_pct": 100.0,
+    "citation_precision_pct": 100.0,
+    "citations_found": 8,
+    "case_id": "tcs_vs_infy",
+    "latency_sec": 9.9
+  }
+]
