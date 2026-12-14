@@ -31,7 +31,7 @@ Evaluated on real FY2023–FY2026 NSE filings and DuckDB ground-truth metrics (`
 ## Quickstart
 
 ```bash
-git clone [https://github.com/](https://github.com/)<your-username>/india-equity-auditor.git
+git clone https://github.com/Fazzzal/india-equity-auditor.git
 cd india-equity-auditor
 pip install -r requirements.txt
 echo "GOOGLE_API_KEY=your_key_here" > .env
